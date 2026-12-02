@@ -1,0 +1,565 @@
+# Skeleton (step 2 of doc/migration-plan.md). No LVGL, no schedules, no sensor failsafe yet.
+# Daily schedule (every day). DEFAULT times, not chosen by the user: change here.
+substitutions:
+  day_start_hour: "6"      # Home (21 C) from 06:30 ...
+  day_start_min: "30"
+  night_start_hour: "22"   # ... Night (17 C) from 22:30
+  night_start_min: "30"
+  # Location for the outdoor forecast. Personal data: kept in secrets.yaml, not in git.
+  weather_latitude: !secret weather_latitude
+  weather_longitude: !secret weather_longitude
+  weather_place: !secret weather_place   # label on the screen (ASCII only)
+
+esphome:
+  name: thermostat
+  on_boot:
+    priority: -100
+    then:
+      - switch.turn_off: relay   # force relay OFF on every boot
+      - script.execute: backlight_wake   # start the idle-dim timer
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+# Control must not depend on WiFi/API: no reboot_timeout, fallback AP only.
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  ap:
+    ssid: "thermostat-fallback"
+    password: !secret ap_password
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+# Weather forecast for display only (never used for control). Requests run on the MAIN LOOP and an
+# HTTPS connection needs ~40 kB of heap on ESP32 (esphome.io/components/http_request): keep it rare and short.
+http_request:
+  timeout: 6s
+  verify_ssl: true
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Madrid
+    on_time_sync:
+      - script.execute: apply_schedule
+    on_time:
+      - cron: "0 ${day_start_min} ${day_start_hour} * * *"
+        then:
+          - script.execute: apply_schedule
+      - cron: "0 ${night_start_min} ${night_start_hour} * * *"
+        then:
+          - script.execute: apply_schedule
+
+i2c:
+  sda: 25
+  scl: 32
+  frequency: 100kHz
+
+spi:
+  clk_pin: 18
+  mosi_pin: 23
+  miso_pin: 19
+
+sensor:
+  - platform: bme280_i2c
+    address: 0x76
+    update_interval: 30s
+    iir_filter: 4x
+    temperature:
+      id: room_temp
+      name: "Room Temperature"
+      oversampling: 4x
+      filters:
+        - timeout: 5min      # stale reading -> NaN (only fires after a first valid value)
+        - offset: !lambda return id(temp_offset).state;   # self-heating compensation, NaN stays NaN
+
+number:
+  - platform: template
+    id: temp_offset
+    name: "Temperature Offset"
+    optimistic: true
+    restore_value: true
+    initial_value: -1.0    # PLACEHOLDER: calibrate against a reference thermometer
+    min_value: -5.0
+    max_value: 5.0
+    step: 0.1
+    entity_category: config
+
+globals:
+  - id: screen_awake      # backlight at full brightness (not dimmed)
+    type: bool
+    initial_value: "true"
+  - id: ignore_click      # touch that only woke the screen must not press a button
+    type: bool
+    initial_value: "false"
+  - id: failsafe_active
+    type: bool
+    initial_value: "false"
+  - id: out_temp          # outdoor forecast "now" (Open-Meteo), NaN until the first success
+    type: float
+    initial_value: "NAN"
+  - id: out_min           # today's forecast minimum
+    type: float
+    initial_value: "NAN"
+  - id: out_max           # today's forecast maximum
+    type: float
+    initial_value: "NAN"
+  - id: out_ok_ms         # millis() of the last successful weather update (0 = never)
+    type: uint32_t
+    initial_value: "0"
+
+# Sensor failsafe: no valid reading (never at boot, or stale >5 min) -> heating OFF.
+# Recovers to HEAT automatically when valid readings return.
+interval:
+  - interval: 1s
+    then:
+      - script.execute: ui_refresh
+  - interval: 30min
+    startup_delay: 30s
+    then:
+      - script.execute: weather_update
+  - interval: 30s
+    then:
+      - lambda: |-
+          ESP_LOGI("status", "room=%.2f setpoint=%.1f action=%d mode=%d relay=%d failsafe=%d offset=%.1f heap=%u maxblk=%u",
+                   id(room_temp).state, id(thermostat_ctrl).target_temperature,
+                   (int) id(thermostat_ctrl).action, (int) id(thermostat_ctrl).mode,
+                   (int) id(relay).state, (int) id(failsafe_active), id(temp_offset).state,
+                   (unsigned) esp_get_free_heap_size(), (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+          bool bad = isnan(id(room_temp).state);
+          if (bad && millis() > 120000 && !id(failsafe_active)) {
+            id(failsafe_active) = true;
+            ESP_LOGW("failsafe", "No valid temperature: heating OFF");
+            id(relay).turn_off();
+            auto call = id(thermostat_ctrl).make_call();
+            call.set_mode(CLIMATE_MODE_OFF);
+            call.perform();
+          } else if (!bad && id(failsafe_active)) {
+            id(failsafe_active) = false;
+            ESP_LOGI("failsafe", "Temperature valid again: back to HEAT");
+            auto call = id(thermostat_ctrl).make_call();
+            call.set_mode(CLIMATE_MODE_HEAT);
+            call.perform();
+          }
+
+switch:
+  - platform: gpio
+    id: relay
+    name: "Boiler Relay"
+    pin:
+      number: GPIO33
+      inverted: true     # LOW = relay on in current firmware
+    restore_mode: ALWAYS_OFF
+
+climate:
+  - platform: thermostat
+    id: thermostat_ctrl
+    name: "Thermostat"
+    sensor: room_temp
+    min_heating_off_time: 300s
+    min_heating_run_time: 300s
+    min_idle_time: 30s
+    heat_deadband: 0.5
+    heat_overrun: 0.5
+    startup_delay: true
+    heat_action:
+      - switch.turn_on: relay
+    idle_action:
+      - switch.turn_off: relay
+    default_preset: Home
+    # Always boot into HEAT + schedule (no UI control to leave a restored OFF, e.g. after a sensor failsafe).
+    on_boot_restore_from: default_preset
+    visual:
+      min_temperature: 10
+      max_temperature: 30
+      temperature_step: 0.5
+    preset:
+      - name: Home           # "Casa"
+        default_target_temperature_low: 21
+        mode: HEAT
+      - name: Sleep          # "Noche"
+        default_target_temperature_low: 17
+        mode: HEAT
+
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: GPIO15
+    inverted: true       # UNVERIFIED on hardware: current firmware LOW = on
+  - platform: ledc
+    id: buzzer_out
+    pin: GPIO21
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: "Backlight"
+    output: backlight_pwm
+    restore_mode: ALWAYS_ON
+
+# Backlight: full brightness on touch, dim after 10 s of inactivity (replaces the old blackout).
+script:
+  - id: backlight_wake
+    mode: restart
+    then:
+      - lambda: 'id(screen_awake) = true;'
+      - light.turn_on:
+          id: backlight
+          brightness: 100%
+      - delay: 10s
+      - light.turn_on:
+          id: backlight
+          brightness: 15%
+          transition_length: 1s
+      - lambda: 'id(screen_awake) = false;'
+
+# Refresh all UI elements (called every second and right after a button press).
+  - id: ui_refresh
+    mode: single
+    then:
+      - lvgl.label.update:
+          id: lbl_set
+          text:
+            format: "%.1f"
+            args: ['id(thermostat_ctrl).target_temperature']
+      - lvgl.label.update:
+          id: lbl_room
+          text:
+            format: "%.1f°C"
+            args: ['id(room_temp).state']
+      - lvgl.label.update:
+          id: lbl_clock
+          text: !lambda |-
+            auto t = id(sntp_time).now();
+            return t.is_valid() ? t.strftime("%H:%M") : std::string("--:--");
+      # Date "Mie 02/12/2026". ASCII only (built-in LVGL font has no accents); sunday = 1.
+      - lvgl.label.update:
+          id: lbl_date
+          text: !lambda |-
+            auto t = id(sntp_time).now();
+            if (!t.is_valid()) return std::string("--/--/----");
+            static const char *const days[] = {"Dom", "Lun", "Mar", "Mie", "Jue", "Vie", "Sab"};
+            char buf[20];
+            snprintf(buf, sizeof(buf), "%s %02d/%02d/%04d", days[t.day_of_week - 1], t.day_of_month, t.month, t.year);
+            return std::string(buf);
+      # Outdoor forecast: "--" if never received or older than 3 h.
+      - lvgl.label.update:
+          id: lbl_out_temp
+          text: !lambda |-
+            bool ok = id(out_ok_ms) != 0 && (millis() - id(out_ok_ms)) < 10800000UL && !isnan(id(out_temp));
+            if (!ok) return std::string("--");
+            char b[16];
+            snprintf(b, sizeof(b), "%.1f°C", id(out_temp));
+            return std::string(b);
+      - lvgl.label.update:
+          id: lbl_out_range
+          text: !lambda |-
+            bool ok = id(out_ok_ms) != 0 && (millis() - id(out_ok_ms)) < 10800000UL &&
+                      !isnan(id(out_min)) && !isnan(id(out_max));
+            if (!ok) return std::string("");
+            char b[24];
+            snprintf(b, sizeof(b), "%.0f° / %.0f°", id(out_min), id(out_max));
+            return std::string(b);
+      - lvgl.label.update:
+          id: lbl_status
+          text: !lambda |-
+            if (id(failsafe_active)) return std::string("SENSOR FAULT");
+            if (id(thermostat_ctrl).mode == CLIMATE_MODE_OFF) return std::string("OFF");
+            std::string st = id(thermostat_ctrl).action == CLIMATE_ACTION_HEATING ? "HEATING" : "IDLE";
+            auto pr = id(thermostat_ctrl).preset.value_or(CLIMATE_PRESET_NONE);
+            if (pr == CLIMATE_PRESET_HOME) st += " - HOME";
+            else if (pr == CLIMATE_PRESET_SLEEP) st += " - NIGHT";
+            return st;
+      # Ring colour: grey = off/fault, red = heating, blue = room above setpoint, green = ok.
+      - if:
+          condition:
+            lambda: 'return id(failsafe_active) || id(thermostat_ctrl).mode == CLIMATE_MODE_OFF;'
+          then:
+            - lvgl.widget.update: {id: ring, border_color: 0x808080}
+          else:
+            - if:
+                condition:
+                  lambda: 'return id(thermostat_ctrl).action == CLIMATE_ACTION_HEATING;'
+                then:
+                  - lvgl.widget.update: {id: ring, border_color: 0xFF0000}
+                else:
+                  - if:
+                      condition:
+                        lambda: 'return id(room_temp).state > id(thermostat_ctrl).target_temperature + 0.5f;'
+                      then:
+                        - lvgl.widget.update: {id: ring, border_color: 0x0000FF}
+                      else:
+                        - lvgl.widget.update: {id: ring, border_color: 0x00FF00}
+
+  # Picks the preset for the current time. Skipped while the sensor failsafe is active.
+  # A manual setpoint change lasts until the next scheduled change (which resets it to the preset value).
+  - id: apply_schedule
+    mode: queued
+    then:
+      - lambda: |-
+          if (id(failsafe_active)) return;
+          auto t = id(sntp_time).now();
+          if (!t.is_valid()) return;
+          int m = t.hour * 60 + t.minute;
+          bool day = m >= (${day_start_hour} * 60 + ${day_start_min}) &&
+                     m < (${night_start_hour} * 60 + ${night_start_min});
+          auto call = id(thermostat_ctrl).make_call();
+          call.set_preset(day ? CLIMATE_PRESET_HOME : CLIMATE_PRESET_SLEEP);
+          call.perform();
+
+  # Outdoor forecast for the location in secrets.yaml (weather_latitude / weather_longitude / weather_place).
+  # Display only. Skipped without WiFi. Data: Open-Meteo.com (CC-BY 4.0), non-commercial use.
+  - id: weather_update
+    mode: single
+    then:
+      - if:
+          condition:
+            wifi.connected:
+          then:
+            - http_request.get:
+                url: "https://api.open-meteo.com/v1/forecast?latitude=${weather_latitude}&longitude=${weather_longitude}&current=temperature_2m&daily=temperature_2m_max,temperature_2m_min&timezone=Europe%2FMadrid&forecast_days=1"
+                capture_response: true
+                max_response_buffer_size: 2048
+                on_response:
+                  then:
+                    - lambda: |-
+                        if (response->status_code != 200) {
+                          ESP_LOGW("weather", "HTTP status %d", response->status_code);
+                          return;
+                        }
+                        json::parse_json(body, [](JsonObject root) -> bool {
+                          float t = root["current"]["temperature_2m"] | NAN;
+                          float lo = root["daily"]["temperature_2m_min"][0] | NAN;
+                          float hi = root["daily"]["temperature_2m_max"][0] | NAN;
+                          if (isnan(t)) {
+                            ESP_LOGW("weather", "No temperature in the response");
+                            return false;
+                          }
+                          id(out_temp) = t;
+                          id(out_min) = lo;
+                          id(out_max) = hi;
+                          id(out_ok_ms) = millis();
+                          ESP_LOGI("weather", "outdoor now=%.1f min=%.1f max=%.1f", t, lo, hi);
+                          return true;
+                        });
+                on_error:
+                  then:
+                    - logger.log:
+                        level: WARN
+                        tag: weather
+                        format: "Weather request failed"
+
+  - id: setpoint_up
+    then:
+      - climate.control:
+          id: thermostat_ctrl
+          target_temperature: !lambda |-
+            return std::min(30.0f, id(thermostat_ctrl).target_temperature + 0.5f);
+      - rtttl.play: "beep:d=16,o=6,b=200:c"
+      - script.execute: ui_refresh
+
+  - id: setpoint_down
+    then:
+      - climate.control:
+          id: thermostat_ctrl
+          target_temperature: !lambda |-
+            return std::max(10.0f, id(thermostat_ctrl).target_temperature - 0.5f);
+      - rtttl.play: "beep:d=16,o=6,b=200:c"
+      - script.execute: ui_refresh
+
+lvgl:
+  id: lvgl_ui
+  rotation: 90           # landscape, to be confirmed on hardware
+  buffer_size: 25%       # no PSRAM: start small (UNVERIFIED on device)
+  bg_color: 0x000000
+  text_color: 0xFFFFFF
+  widgets:
+    - label:
+        id: lbl_clock
+        x: 5
+        y: 5
+        text: "--:--"
+    - label:
+        id: lbl_date
+        x: 58
+        y: 5
+        text: "--/--/----"
+    - label:
+        id: lbl_status
+        x: 160
+        y: 5
+        width: 155
+        text_align: RIGHT
+        text: ""
+    # Outdoor forecast (Open-Meteo), right column between the up and down buttons
+    - label:
+        x: 215
+        y: 86
+        width: 100
+        text_align: CENTER
+        text_font: montserrat_12
+        text: "${weather_place}"
+    - label:
+        id: lbl_out_temp
+        x: 215
+        y: 104
+        width: 100
+        text_align: CENTER
+        text_font: montserrat_24
+        text: "--"
+    - label:
+        id: lbl_out_range
+        x: 215
+        y: 136
+        width: 100
+        text_align: CENTER
+        text_font: montserrat_12
+        text: ""
+    # Big ring (centre 120,120)
+    - obj:
+        id: ring
+        x: 30
+        y: 30
+        width: 180
+        height: 180
+        radius: 100%
+        bg_opa: TRANSP
+        border_width: 10
+        border_color: 0x808080
+        pad_all: 0
+        scrollable: false
+        clickable: false
+    - label:
+        id: lbl_set
+        x: 45
+        y: 94
+        width: 110
+        text_align: CENTER
+        text_font: montserrat_48
+        text: "--"
+    - label:
+        x: 158
+        y: 100
+        text_font: montserrat_24
+        text: "°C"
+    # Small room-temperature circle
+    - obj:
+        x: 20
+        y: 160
+        width: 80
+        height: 80
+        radius: 100%
+        bg_color: 0x202020
+        border_width: 0
+        pad_all: 0
+        scrollable: false
+        clickable: false
+    - label:
+        x: 40
+        y: 172
+        text_font: montserrat_14
+        text: "Room"
+    - label:
+        id: lbl_room
+        x: 25
+        y: 195
+        width: 70
+        text_align: CENTER
+        text_font: montserrat_18
+        text: "--"
+    # Setpoint buttons
+    - button:
+        x: 242
+        y: 22
+        width: 48
+        height: 48
+        radius: 100%
+        bg_opa: TRANSP
+        border_width: 2
+        border_color: 0xFFFFFF
+        shadow_width: 0
+        on_click:
+          - if:
+              condition:
+                lambda: 'return !id(ignore_click);'
+              then:
+                - script.execute: setpoint_up
+        widgets:
+          - label:
+              align: CENTER
+              text_font: montserrat_20
+              text: "\uF077"
+    - button:
+        x: 242
+        y: 170
+        width: 48
+        height: 48
+        radius: 100%
+        bg_opa: TRANSP
+        border_width: 2
+        border_color: 0xFFFFFF
+        shadow_width: 0
+        on_click:
+          - if:
+              condition:
+                lambda: 'return !id(ignore_click);'
+              then:
+                - script.execute: setpoint_down
+        widgets:
+          - label:
+              align: CENTER
+              text_font: montserrat_20
+              text: "\uF078"
+
+rtttl:
+  output: buzzer_out
+  id: buzzer
+
+display:
+  - platform: mipi_spi
+    id: tft
+    model: ILI9341
+    cs_pin: GPIO5
+    dc_pin: GPIO4
+    reset_pin: GPIO22
+    auto_clear_enabled: false   # LVGL renders the display
+    update_interval: never
+
+touchscreen:
+  - platform: xpt2046
+    id: touch
+    display: tft
+    cs_pin: GPIO14
+    on_touch:
+      - lambda: 'id(ignore_click) = !id(screen_awake);'   # evaluated BEFORE waking
+      - script.execute: backlight_wake
+    # interrupt_pin: UNVERIFIED (GPIO27 vs GPIO2). Polled, like the current firmware.
+    update_interval: 50ms
+    threshold: 400
+    # LVGL rotates touch coordinates itself and expects the NATIVE portrait frame (240x320).
+    # Measured 2026-12-02 with presses on known spots (top-left, bottom-right, top-right):
+    # driver X channel = screen VERTICAL (high at top), driver Y channel = screen HORIZONTAL
+    # (high at left). In the native frame that is: no swap, mirror_y only.
+    # (An earlier swap_xy + mirror_x guess was wrong: it assumed two presses were on the buttons.)
+    transform:
+      swap_xy: false
+      mirror_x: false
+      mirror_y: true
+    calibration:
+      x_min: 250
+      x_max: 3900
+      y_min: 370
+      y_max: 3860

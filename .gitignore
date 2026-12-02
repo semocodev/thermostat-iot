@@ -4,3 +4,5 @@ secrets.h
 *.ino.cpp
 
 *.pdf
+esphome/secrets.yaml
+esphome/.esphome/
